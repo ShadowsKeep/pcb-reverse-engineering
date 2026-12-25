@@ -30,13 +30,15 @@ Needs Pillow and numpy.
 
 import argparse
 import csv
+import hashlib
 import math
 import os
 import pickle
+import re
 import sys
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import board as BD  # noqa: E402
@@ -50,12 +52,10 @@ FIELDS = ["id", "side", "x_mm", "y_mm", "w_mm", "h_mm", "ref", "source",
 READING = FIELDS[8:]
 
 
-def rows(name):
-    path = os.path.join(BD.DATA, name)
-    if not os.path.exists(path):
-        return []
-    with open(path, newline="", encoding="utf-8") as fh:
-        return list(csv.DictReader(fh))
+def file_name(name):
+    """A part's name as a file name every system takes. A changed name gets a short mark, so two never collide."""
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-") or "part"
+    return safe if safe == name else "%s-%s" % (safe, hashlib.sha256(name.encode("utf-8")).hexdigest()[:4])
 
 
 def is_skipped_ref(ref):
@@ -68,20 +68,20 @@ def is_skipped_ref(ref):
 
 def parts():
     out = []
-    for r in rows("known-parts.csv"):
+    for r in BD.rows("known-parts.csv"):
         if is_skipped_ref(r["ref"]):
             continue
         x0, y0, x1, y1 = (float(r[k]) for k in ("x0_mm", "y0_mm", "x1_mm", "y1_mm"))
         out.append(dict(id=r["ref"], side=r["side"], x=(x0 + x1) / 2, y=(y0 + y1) / 2, w=x1 - x0, h=y1 - y0,
                         ref=r["ref"], source="placed part"))
-    for r in rows("placeholders.csv"):
+    for r in BD.rows("placeholders.csv"):
         if any(w in r["name"].lower() for w in SKIP_WORDS):
             continue
         x0, y0, x1, y1 = (float(r[k]) for k in ("x0_mm", "y0_mm", "x1_mm", "y1_mm"))
         out.append(dict(id=r["name"].replace(" ", "-"), side=r.get("side") or "top", x=(x0 + x1) / 2,
                         y=(y0 + y1) / 2, w=x1 - x0, h=y1 - y0, ref="", source="placeholder box"))
     placed = [p for p in out if p["source"] == "placed part"]
-    for r in rows("components.csv"):
+    for r in BD.rows("components.csv"):
         if r.get("size_class") not in SIZES:
             continue
         x, y, w, h = (float(r[k]) for k in ("x_mm", "y_mm", "w_mm", "h_mm"))
@@ -179,15 +179,6 @@ def crop(maps, p, min_px=420, alt=0):
     return c
 
 
-def font(size):
-    for name in ("arialbd.ttf", "arial.ttf", "DejaVuSans-Bold.ttf", "Helvetica.ttc"):
-        try:
-            return ImageFont.truetype(name, size)
-        except OSError:
-            pass
-    return ImageFont.load_default()
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rotate", action="store_true", help="also write each part at four angles")
@@ -207,11 +198,11 @@ def main():
         if c is None:
             print("%s: no map or photo covers it" % p["id"])
             continue
-        c.save(os.path.join(OUT, "%s.png" % p["id"]))
+        c.save(os.path.join(OUT, "%s.png" % file_name(p["id"])))
         for k in (1, 2):                               # other photos of the same part, for when the first is unclear
             alt = crop(maps, p, alt=k)
             if alt is not None:
-                alt.save(os.path.join(OUT, "%s-photo%d.png" % (p["id"], k + 1)))
+                alt.save(os.path.join(OUT, "%s-photo%d.png" % (file_name(p["id"]), k + 1)))
         if a.rotate:
             turned = [c.rotate(r, expand=True) for r in (0, 90, 180, 270)]
             strip = Image.new("RGB", (sum(t.width for t in turned) + 30, max(c.width, c.height)), (20, 20, 20))
@@ -219,11 +210,11 @@ def main():
             for t in turned:
                 strip.paste(t, (x, 0))
                 x += t.width + 10
-            strip.save(os.path.join(OUT, "%s-rotations.png" % p["id"]))
+            strip.save(os.path.join(OUT, "%s-rotations.png" % file_name(p["id"])))
         pics.append((p, c))
 
     # contact sheets: 12 parts each, 3 across, labelled
-    cell, f = 440, font(22)
+    cell, f = 440, BD.font(22)
     for n in range(0, len(pics), 12):
         chunk = pics[n:n + 12]
         sheet = Image.new("RGB", (3 * cell, math.ceil(len(chunk) / 3) * (cell + 34)), (25, 25, 25))
@@ -237,22 +228,20 @@ def main():
         sheet.save(os.path.join(OUT, "sheet-%d.jpg" % (n // 12 + 1)), quality=90)
 
     # markings.csv: add new parts, keep everything already read
-    old = {r["id"]: r for r in rows("markings.csv")}
+    old = {r["id"]: r for r in BD.rows("markings.csv")}
     ids = {p["id"] for p in ps}
-    with open(os.path.join(BD.DATA, "markings.csv"), "w", newline="", encoding="utf-8") as fh:
-        w = csv.DictWriter(fh, fieldnames=FIELDS, lineterminator="\n")
-        w.writeheader()
-        for p in ps:
-            r = dict(id=p["id"], side=p["side"], x_mm="%.2f" % p["x"], y_mm="%.2f" % p["y"], w_mm="%.2f" % p["w"],
-                     h_mm="%.2f" % p["h"], ref=p["ref"], source=p["source"])
-            for k in READING:
-                r[k] = old.get(p["id"], {}).get(k, "")
-            w.writerow(r)
-        for k, r in old.items():                      # parts no longer found stay listed, marked
-            if k not in ids:
-                note = r.get("note") or ""
-                r["note"] = note if "no longer found" in note else (note + " (no longer found)").strip()
-                w.writerow({f2: r.get(f2, "") for f2 in FIELDS})
+    table = []
+    for p in ps:
+        r = dict(id=p["id"], side=p["side"], x_mm="%.2f" % p["x"], y_mm="%.2f" % p["y"], w_mm="%.2f" % p["w"],
+                 h_mm="%.2f" % p["h"], ref=p["ref"], source=p["source"])
+        r.update({k: old.get(p["id"], {}).get(k, "") for k in READING})
+        table.append([r[f2] for f2 in FIELDS])
+    for k, r in old.items():                          # parts no longer found stay listed, marked
+        if k not in ids:
+            note = r.get("note") or ""
+            r["note"] = note if "no longer found" in note else (note + " (no longer found)").strip()
+            table.append([r.get(f2, "") for f2 in FIELDS])
+    BD.write_rows("markings.csv", FIELDS, table)
     unread = sum(1 for p in ps if not old.get(p["id"], {}).get("marking"))
     print("%d parts cropped to work/parts/, %d sheets; %d still to read in data/markings.csv"
           % (len(pics), math.ceil(len(pics) / 12), unread))
