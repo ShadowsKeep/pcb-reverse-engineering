@@ -1,6 +1,6 @@
 # Rework: a tested toolkit and an editor that works like VS Code
 
-2026-12-25. Status: built, waiting for review. Every choice that was open is listed under [Choices](#choices) with its
+2026-12-25. Status: built, released as 0.4.0. Every choice that was open is listed under [Choices](#choices) with its
 reason, so it can be turned back.
 
 ## In short
@@ -111,6 +111,5 @@ All names and sizes on it are made up.
 | `unittest` | `pytest` | Nothing to install |
 | One command, `run_steps.py`, beside the separate scripts | Only the separate scripts | Nine commands are a reason to give up; the separate ones are still there |
 | Small parts in KiCad are parts with two pads | An outline, as before | A net can only end at a pad |
-| The version stays 0.3.0 until a release is asked for | Set 0.4.0 now | The plugin updates for people when the number changes |
 | Measured values are typed in | Read the meter over Bluetooth | Every meter speaks its own language, and none was here to try it with |
 | Ideas such as other export formats or "find more like this" stay out | Build them now | They are new functions; this is about what is there |
