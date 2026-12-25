@@ -433,7 +433,7 @@ def main():
         sys.exit("%s already holds a project: choose another folder" % a.folder)
     make(a.folder, a.mask, a.seed)
     print("The demo board is in %s: 2 photos of a whole side and %d close-ups." % (a.folder, 18))
-    print("Next: go into that folder and run  rectify_photo.py photos/whole-top.jpg --side top")
+    print("Next: go into that folder and run  run_steps.py  (every step), then  review_tool.py  (the editor)")
 
 
 if __name__ == "__main__":
