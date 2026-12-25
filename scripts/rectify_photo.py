@@ -11,60 +11,44 @@ Usage (from your project folder):
 Writes work/flat-top.jpg / work/flat-bottom.jpg (30 px/mm, 2 mm margin). The bottom side
 is flipped left-right, so both pictures show the board as seen from the top.
 
+--turn     turn the photo first, if the board lies on its side or upside down in it
 --aspect   board width / height to use instead of board.json
 --debug    also write the board mask next to the output and print the corners found
 
-Assumes a green solder mask on a background that is not green. Needs Pillow and numpy only.
+The solder mask may have any clear colour (green, blue, red, purple, yellow), on a background of another colour.
+Needs Pillow and numpy only.
 """
 
 import argparse
+import os
 import random
 import sys
 
 import numpy as np
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageOps
 
-import board as BD
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import board as BD  # noqa: E402
+import colour as K  # noqa: E402
+import shapes as S  # noqa: E402
 
 BOARD_W, BOARD_H = BD.BW, BD.BH
 
 
-def board_mask(im, work_w=700):
-    """True where the picture shows board (green solder mask or gold edge plating)."""
+def board_mask(im, colour, work_w=700):
+    """True where the picture shows board (solder mask or gold edge plating), and the scale used."""
     s = work_w / im.width
     small = im.resize((work_w, round(im.height * s)), Image.BILINEAR)
-    hsv = np.asarray(small.convert("HSV"), dtype=float)
-    h, sat, val = hsv[..., 0] * 360 / 255, hsv[..., 1] / 255, hsv[..., 2] / 255
-    m = (h > 35) & (h < 175) & (sat > 0.30) & (val > 0.18)
-    mi = Image.fromarray((m * 255).astype("uint8"))
-    # close the gaps left by chips, labels and connectors, then drop specks
-    mi = mi.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.MinFilter(9))
-    mi = mi.filter(ImageFilter.MinFilter(5)).filter(ImageFilter.MaxFilter(5))
-    m = np.asarray(mi) > 127
+    m = K.board_pixels(small, colour)
+    m = S.open_(S.close(m, 9), 5)              # close the gaps left by chips, labels and connectors, then drop specks
     return keep_largest(m), s
 
 
 def keep_largest(m):
-    lab = np.zeros(m.shape, dtype=np.int32)
-    best, best_n, cur = 0, 0, 0
-    H, W = m.shape
-    for y0, x0 in zip(*np.nonzero(m)):
-        if lab[y0, x0]:
-            continue
-        cur += 1
-        stack = [(y0, x0)]
-        lab[y0, x0] = cur
-        n = 0
-        while stack:
-            y, x = stack.pop()
-            n += 1
-            for yy, xx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
-                if 0 <= yy < H and 0 <= xx < W and m[yy, xx] and not lab[yy, xx]:
-                    lab[yy, xx] = cur
-                    stack.append((yy, xx))
-        if n > best_n:
-            best, best_n = cur, n
-    return lab == best
+    lab, n = S.label(m)
+    if not n:
+        sys.exit("No board found in this photo. Is all of it in the picture, on a plain background of another colour?")
+    return lab == int(np.argmax(np.bincount(lab[lab > 0])))
 
 
 def supporting_line(pts, outward, tol=2.0, iters=4000, seed=1):
@@ -118,8 +102,8 @@ def homography(src, dst):
     return vt[-1].reshape(3, 3)
 
 
-def find_corners(im, debug_path=None):
-    m, s = board_mask(im)
+def find_corners(im, colour, debug_path=None):
+    m, s = board_mask(im, colour)
     H, W = m.shape
     rows = np.nonzero(m.any(axis=1))[0]
     cols = np.nonzero(m.any(axis=0))[0]
@@ -138,24 +122,36 @@ def find_corners(im, debug_path=None):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("photo")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("photo", help="a photo that shows the whole board, straight from above")
     ap.add_argument("--side", choices=("top", "bottom"), required=True, help="the side of the board the photo shows")
-    ap.add_argument("--ppmm", type=float, default=BD.FLAT_PPMM)
-    ap.add_argument("--aspect", type=float, default=BOARD_W / BOARD_H)
+    ap.add_argument("--ppmm", type=float, default=BD.FLAT_PPMM, help="pixels per mm of the result (default %(default)s)")
+    ap.add_argument("--aspect", type=float, default=BOARD_W / BOARD_H, help="width divided by height, if not as in board.json")
     ap.add_argument("--margin", type=float, default=BD.MARGIN, help="mm of background kept around the board")
-    ap.add_argument("--debug", action="store_true")
+    ap.add_argument("--turn", type=int, choices=(0, 90, 180, 270), default=0, help="turn the photo clockwise first")
+    ap.add_argument("--debug", action="store_true", help="also save what was taken for board")
     a = ap.parse_args()
     a.out = BD.flat(a.side)
     a.mirror = a.side == "bottom"      # the bottom is flipped left-right so it lines up with the top view
 
     im = ImageOps.exif_transpose(Image.open(a.photo)).convert("RGB")
-    tl, tr, br, bl = find_corners(im, a.out + ".mask.png" if a.debug else None)
+    if a.turn:
+        im = im.rotate(-a.turn, expand=True)
+    colour = K.in_photo(im)
+    print("solder mask: %s" % K.name(colour))
+    tl, tr, br, bl = find_corners(im, colour, a.out + ".mask.png" if a.debug else None)
+    ratio = ((np.hypot(*(tr - tl)) + np.hypot(*(br - bl))) / (np.hypot(*(bl - tl)) + np.hypot(*(br - tr))))
     if a.debug:
         print("corners TL TR BR BL:", [tuple(round(float(v)) for v in c) for c in (tl, tr, br, bl)])
-        w = (np.hypot(*(tr - tl)) + np.hypot(*(br - bl))) / 2
-        h = (np.hypot(*(bl - tl)) + np.hypot(*(br - tr))) / 2
-        print("photo ratio w/h: %.4f" % (w / h))
+        print("photo ratio w/h: %.4f" % ratio)
+    off = abs(np.log(ratio / a.aspect))
+    if off > 0.12:
+        if abs(np.log(ratio * a.aspect)) < 0.12:
+            sys.exit("In this photo the board lies on its side: it is %.2f times as wide as it is high, and board.json says %.2f.\n"
+                     "Turn it with  --turn 90  or  --turn 270  (clockwise), so that it stands as you measured it."
+                     % (ratio, a.aspect))
+        print("Careful: in the photo the board is %.2f times as wide as it is high, and board.json says %.2f. Check the size\n"
+              "in board.json, and that all four edges are in the picture." % (ratio, a.aspect))
 
     bw, bh = BOARD_H * a.aspect, BOARD_H
     mg = a.margin

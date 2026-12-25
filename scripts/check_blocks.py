@@ -17,6 +17,7 @@ under 1 mm as a hint and confirm it with suggest_vias.py before moving anything.
 Needs Pillow and numpy only.
 """
 
+import argparse
 import os
 import sys
 
@@ -25,6 +26,7 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import board as BD  # noqa: E402
+
 PP = 16.0          # px per mm for the comparison
 MARGIN = BD.MARGIN
 SEARCH = 5.0       # mm
@@ -72,6 +74,7 @@ def misplaced(dx, dy, ratio):
 
 
 def main():
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     bad = []
     for side in ("top", "bottom"):
         grid = norm(load(os.path.join(BD.MAPS, "%s-grid.jpg" % side)))

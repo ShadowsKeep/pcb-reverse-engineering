@@ -1,149 +1,128 @@
 # PCB Reverse Engineering from Photos
 
-**Reverse engineer a printed circuit board with a phone camera.** Take close-up photos of both sides of a PCB and get a sharp, to-scale map of the board, lists of its vias, test pads and components, a picture of its copper traces, and a KiCad board file with the photos as tracing layers.
+**Reverse engineer a printed circuit board with a phone camera.** Take close-up photos of both sides of a board and get a sharp, to-scale map, lists of its vias, test pads and parts, its copper traces, and a KiCad board file with the photos to draw over.
 
-It is a [Claude Code](https://claude.com/claude-code) plugin, so Claude can run the whole process for you. The scripts also work on their own: plain Python with Pillow and numpy, no OpenCV.
+![The editor on the demo board: a trace followed through vias, with every pin it reaches and how sure that is](docs/pictures/editor.jpg)
 
-Useful for repairing a board with no schematic, documenting old hardware, cloning a simple board, or finding where a programming header connects.
+For repairing a board with no schematic, documenting old hardware, cloning a simple board, or finding where a programming header goes. The scripts run on your own computer and upload nothing. Use it with [Claude Code](https://claude.com/claude-code), which can run the whole process with you, or as plain Python scripts.
 
-**Tried it on a board? Tell us how it went**, good or bad: [share a board result](https://github.com/ShadowsKeep/pcb-reverse-engineering/issues/new?template=board_result.yml) · [report a problem](https://github.com/ShadowsKeep/pcb-reverse-engineering/issues/new?template=bug_report.yml) · [ask a question](https://github.com/ShadowsKeep/pcb-reverse-engineering/discussions). If it is useful to you, a star helps others find it.
+## Try it without a board
 
-## What you get
+You need Python 3.9 or newer.
 
-| Result | File |
+```
+git clone https://github.com/ShadowsKeep/pcb-reverse-engineering
+cd pcb-reverse-engineering
+pip install -r requirements.txt
+python scripts/demo_board.py my-demo
+cd my-demo
+python ../scripts/run_steps.py
+python ../scripts/review_tool.py
+```
+
+`demo_board.py` draws a made-up board and takes tilted, unevenly lit photos of it. The steps take a few minutes, then the editor opens in your browser. Press `W` and click a trace.
+
+## Features
+
+**Maps**
+- A photo of the whole side is made straight and to scale from its four edges.
+- Every close-up finds its own place on the board, turned and tilted as it is.
+- The sharpest photo is used for every 10 mm block, so nothing is blurred by mixing.
+- Green, blue, red and purple boards: the colour is measured, not assumed. Yellow should work too, but has not been tried.
+
+**What is on the board**
+- Finds vias, test pads, solder pads and small parts, with positions in millimetres.
+- Checks the vias of one side against the other.
+- Cuts every chip out of the sharpest close-ups so its marking can be read, and keeps a list of what each one is.
+- Puts datasheet pin names on the pins.
+
+**Traces and measuring**
+- Follows a trace through vias to every pin it reaches, and says how sure it is of each.
+- Checks itself against nets you know, and says when it fails.
+- Records what beeps and plans which pins to try first. Every reading corrects the traces.
+- Shows on the photo where to put the red and the black lead for volts, ohms, amps and signals, in a safe order, and keeps what you measured.
+
+**An editor that works like VS Code**
+- Tabs for the two sides, side bars, a list of problems, a list of all commands, search, right-click menus, undo and redo.
+- Dark or light, as your computer is set.
+- [All functions and keys](docs/editor.md)
+
+**KiCad**
+- Writes a board with outline, holes, vias, pads, your chips and small parts, and both photos as locked layers.
+- Connections you measured show as thin lines to route.
+- Keeps a board you changed when it writes a new one.
+
+| Where to measure, step by step | Every net in a colour of its own |
 |---|---|
-| To-scale map of each side, built from the sharpest close-up in every 10 mm block | `maps/top-grid.jpg`, `maps/bottom-grid.jpg` |
-| Vias, test pads, solder pads and component outlines, with positions in millimetres | `data/vias.csv`, `testpads.csv`, `pads.csv`, `components.csv` |
-| Copper traces separated from bare board and tinted island by island | `maps/top-copper.jpg`, `maps/bottom-copper.jpg` |
-| A KiCad board: outline, holes, vias, pads, and both photos as locked underlays | `kicad/<name>.kicad_pcb` |
-| A browser editor to correct the lists and follow a trace by clicking it | `review_tool.py` |
-| A picture of every chip cut from the sharpest close-up, and a list of what each one is | `work/parts/`, `data/markings.csv` |
-| Datasheet pin names on the pads in KiCad and in the editor | `data/pinouts.csv`, `data/pins/*.csv` |
+| ![The editor showing where the two leads go on the demo board](docs/pictures/measure.jpg) | ![The copper picture of the demo board](docs/pictures/copper.jpg) |
 
 ## Be clear about the limits
 
-- **Tested on one board:** green solder mask, two layers, about the size of a credit card. The colour thresholds are tuned for that. Other mask colours will need changes.
-- **The automatic net list is experimental and unreliable.** The copper picture is good enough to follow a trace by eye. Joining copper into nets automatically failed its own check on the test board. The tool checks itself against nets you already know and tells you the result; do not trust the net list unless that check passes.
-- **Nothing under a part is visible,** and inner layers are out of reach.
-- **Positions are good to about 0.5 mm.** The two sides line up to about the same.
-- **A person has to review the lists.** The detector misses things and invents things; the editor exists for that.
-- **Confirm any connection that matters with a multimeter.**
+- **Used on one real board only:** green, two layers, about the size of a credit card. The net list failed its own check there. That was version 0.3.0; the present way of following copper has only been measured on drawn boards.
+- **The net list is experimental.** It is a guess from a picture. [On six drawn boards in ordinary light](docs/how-it-works.md#how-well-it-does-on-drawn-boards) it found 83% of the connections and made no wrong one. A real photo is harder. Name two nets you know and it checks itself.
+- **Light matters most.** Copper cannot be told from bare board in the reflection of a lamp. The tools notice poor light and say so.
+- **Black, white and grey boards do not work,** and inner layers and anything under a part cannot be seen.
+- **Positions are good to about 0.5 mm.**
+- **A person has to go over the lists, and a multimeter has the last word.**
 
-## Install as a Claude Code plugin
+## Use it with Claude Code
 
 ```
 /plugin marketplace add ShadowsKeep/pcb-reverse-engineering
 /plugin install pcb-reverse-engineering@shadowskeep
 ```
 
-Then ask Claude something like "reverse engineer the board in this folder", or run `/pcb-reverse-engineering:pcb-reverse-engineering`.
+Then ask something like "reverse engineer the board in this folder". Claude runs the steps, looks at the maps, reads the chip markings, looks the codes up, and tells you what to correct and what to measure.
 
-You also need Python 3.9 or newer with two packages:
+You also need the two packages: `pip install "pillow>=10.1" numpy`. KiCad 8 or newer is needed for the KiCad step only.
 
-```
-pip install pillow numpy
-```
+## Use it on your own board
 
-KiCad 8 or newer is needed only for the last step, the KiCad export.
+1. **Photos:** one of each whole side on a background of another colour, named `whole-top.jpg` and `whole-bottom.jpg`, and 50 to 150 sharp close-ups of each side of 20 to 35 mm each. Soft light, no reflections. Put them in `my-board/photos/`.
+2. **Size:** measure the board with calipers and write `my-board/board.json`:
+   ```json
+   { "name": "my board", "width_mm": 60.0, "height_mm": 40.0 }
+   ```
+3. **Run the steps** in `my-board`: `python ../scripts/run_steps.py --second-round`
+4. **Correct and measure** in the editor: `python ../scripts/review_tool.py`
+5. **Draw it in KiCad:** `python ../scripts/export_kicad.py`
 
-## Taking the photos
+[The guide](docs/guide.md) explains every step, what to do when one goes wrong, and all files.
 
-1. **One photo of the whole board per side,** straight on, on a plain background that is not green, with all four edges in the picture.
-2. **Many close-ups per side.** For a credit-card-sized board, 50 to 150. Each should cover roughly 20 to 35 mm, overlap its neighbours, and be taken straight on in even light.
-3. Measure the board's **width and height in millimetres** with calipers.
+## Results you get
 
-Sharp close-ups matter more than anything else. Blurry ones are skipped automatically.
+| File | What it is |
+|---|---|
+| `maps/top-grid.jpg`, `bottom-grid.jpg` | To-scale map of each side |
+| `maps/top-copper.jpg`, `bottom-copper.jpg` | The same with every net in a colour of its own |
+| `data/vias.csv`, `testpads.csv`, `pads.csv`, `components.csv` | What is on the board, in millimetres |
+| `data/nets-auto.csv` | What seems to be connected, and how sure |
+| `data/measurements.csv` | The volts, ohms and signals you measured, and where |
+| `data/markings.csv`, `work/parts/` | The chips: pictures, and what each one is |
+| `kicad/<name>.kicad_pcb` | The KiCad board |
 
-## Using the scripts directly
+## Documentation
 
-Make a project folder, put the photos in `photos/`, and write a `board.json`:
+- [Guide: from photos to a KiCad board](docs/guide.md)
+- [The editor](docs/editor.md)
+- [How it works, and how well](docs/how-it-works.md)
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md)
 
-```json
-{ "name": "my board", "width_mm": 60.0, "height_mm": 40.0 }
-```
+## Tell us how it went
 
-Run the scripts from that folder, in this order:
+Results from real boards are the most useful thing you can share, good or bad.
 
-| Step | Command | Notes |
-|---|---|---|
-| 1 | `python scripts/rectify_photo.py photos/top.jpg --side top` | Flattens the whole-board photo. Repeat with `--side bottom` |
-| 2 | `python scripts/trace_outline.py` | Board outline and holes |
-| 3 | `python scripts/match_photos.py --jobs 6` | Places every close-up on the board. About 4 s per photo per CPU core |
-| 4 | `python scripts/build_grid_map.py` | The 10 mm block maps |
-| 5 | `python scripts/match_photos.py --base grid --retry-unmatched --no-stitch` then `python scripts/build_grid_map.py --base grid` | Optional second pass: sharper, more photos used |
-| 6 | `python scripts/check_blocks.py` | Flags blocks placed in the wrong spot |
-| 7 | `python scripts/find_features.py --detect` | Finds vias, test pads and parts. Run once |
-| 8 | `python scripts/review_tool.py` | Correct the lists in your browser |
-| 9 | `python scripts/suggest_vias.py --side bottom` | Checks each side's vias against the other side |
-| 10 | `python scripts/map_traces.py` | Copper pictures and the experimental net list |
-| 11 | `python scripts/crop_parts.py --rotate` | A picture of each chip for reading its marking; see below |
-| 12 | `<KiCad's python> scripts/export_kicad.py` | The KiCad board file |
-
-(`scripts/` here means the `scripts` folder of this repository; give its full path if your project is elsewhere.)
-
-Each script explains its inputs and outputs at the top of the file.
-
-## The review editor
-
-`review_tool.py` opens a page on `localhost:8765`:
-
-| Button | Key | What it does |
-|---|---|---|
-| Select an item | S | Click an item, then remove it or change what it is |
-| Add a via | V | Click the via |
-| Add a test pad | T | Click the middle of the pad |
-| Add a solder pad | A | Drag a box over the pad |
-| Add a part | P | Drag a box round the part |
-| Remove items | D | Click each wrong item |
-| Follow a trace | W | Click copper to highlight what the picture says it joins |
-| Record a continuity check | M | Click two points (a chip pin, via, pad or any spot), then press Y if your multimeter beeped or N if it did not |
-
-Scroll to zoom, drag to move, `C` shows the copper map, `Ctrl+Z` undoes. Every change is saved straight away to `data/review.csv`, with a backup. The editor listens on your own computer only.
-
-### Multimeter readings
-
-The picture cannot see copper under parts or inside the board, so the connection map has to come from measurements. Every project we found that ended up with a reliable map measured it. The editor makes that quick:
-
-- **Record a continuity check (M):** click the two points you probed, then press **Y** (beeped) or **N** (no beep). Readings go to `data/probes.csv`.
-- **Probe plan:** pick two parts, for example a connector and a chip. For each pin of the first, it lists the pins of the second that the picture suggests, so you check those first. When the picture is unclear it says so: sweep all the pins.
-- **Compare with the picture:** shows how many readings the trace picture agrees with. Where they differ, the measurement is right.
-- **KiCad:** `export_kicad.py` turns readings between chip pins into nets, so KiCad draws them as ratsnest lines to trace along.
-
-Clean flux off the board before measuring: flux residue can make the meter beep where there is no connection.
-
-## Identifying the chips
-
-`crop_parts.py` cuts every chip and larger part out of the close-ups, picking the photos with the clearest detail at the size of printed text and skipping photos that do not line up at that spot. You get `work/parts/<id>.png` (plus `-photo2`, `-photo3` from other photos, and a four-angle strip with `--rotate`) and contact sheets of 12 parts. Bottom-side parts are flipped back so the text reads normally.
-
-It also keeps `data/markings.csv`, one row per part, with columns for the marking, part number, maker, package, function, confidence, datasheet link and a note. Claude fills these in by reading the pictures and looking up the codes; re-running the script keeps them.
-
-Short SMD codes (two or three characters, such as `1A` or `A7`) are reused by many makers, so an identification from a code alone is a probable match, not proof. The confidence column says which is which.
-
-**Pin names:** write a chip's datasheet pin table as `data/pins/<part>.csv` (columns `pin,function`) and link it in `data/pinouts.csv` (columns `ref,pins_file`). The KiCad export puts the names on the pads, `known-pads.csv` gets a `function` column, and the editor shows them next to pin labels, such as "U1 pin 1 (VDD)".
-
-## How it works
-
-1. **Flatten.** The four board edges in the whole-board photo give the camera tilt; the photo is warped to a rectangle of the measured size.
-2. **Match.** Each close-up is located on the flattened photo by trying rotations and scales, then refined patch by patch.
-3. **Grid.** For every 10 mm block, the close-ups covering it are re-aligned on that block alone and the sharpest one is used, so nothing is blurred by blending.
-4. **Detect.** Solder mask is strongly green and everything on it is not. Vias are a dark hole in a bright ring; test pads are evenly bright discs; parts are black or tan bodies.
-5. **Cross-check.** A via must appear on both sides, which gives an objective test of the via lists.
-6. **Traces.** Copper under the mask is lighter than bare board. Touching copper forms islands; islands are linked through vias and pads.
-
-## Feedback
-
-This has been tested on one board so far, so results from other boards are the most useful thing you can share.
-
-- [How it worked on my board](https://github.com/ShadowsKeep/pcb-reverse-engineering/issues/new?template=board_result.yml): a short form, good or bad results both welcome
+- [How it worked on my board](https://github.com/ShadowsKeep/pcb-reverse-engineering/issues/new?template=board_result.yml): a short form
 - [Something went wrong](https://github.com/ShadowsKeep/pcb-reverse-engineering/issues/new?template=bug_report.yml): paste the last lines the script printed
-- [Ideas](https://github.com/ShadowsKeep/pcb-reverse-engineering/issues/new?template=feature_request.yml) and [questions or show-and-tell](https://github.com/ShadowsKeep/pcb-reverse-engineering/discussions)
+- [Ideas](https://github.com/ShadowsKeep/pcb-reverse-engineering/issues/new?template=feature_request.yml) and [questions](https://github.com/ShadowsKeep/pcb-reverse-engineering/discussions)
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for pull requests. Only share photos of boards you are allowed to share.
+Only share photos of boards you are allowed to share. If it is useful to you, a star helps others find it.
 
 ## Privacy
 
-The repository contains no board photos and no data from any real product. Your photos and results stay in your project folder.
+Your photos and results stay in your project folder. The scripts use no network, and the editor answers your own computer only. **With Claude Code it is different:** the pictures and lists Claude looks at are sent to Claude, as with everything you show it. For a board you may not share, use the scripts by themselves. This repository contains no photo and no data of a real board.
 
 ## Licence
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The editor uses colours of Visual Studio Code's default themes, also under the MIT licence: see [NOTICE-vscode.txt](scripts/editor/NOTICE-vscode.txt).

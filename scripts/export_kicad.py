@@ -1,7 +1,10 @@
 """Write a KiCad board file from the checked lists.
 
-Run with KiCad's own Python, from your project folder, for example on Windows:
-  "C:\\Program Files\\KiCad\\9.0\\bin\\python.exe" export_kicad.py
+Usage (from your project folder):
+  python export_kicad.py
+
+KiCad 8 or newer has to be installed: only the Python that comes with it can write board files. The script finds
+it by itself. If yours is in an unusual place, set KICAD_PYTHON to that python program.
 
 Reads (data/ in your project; only outline.csv is required):
   outline.csv       board outline polygon: x_mm, y_mm from the board's top-left corner, top view
@@ -29,21 +32,26 @@ Writes
   data/known-pads.csv       every pad of the placed parts, with its net if netmap.csv names one
                             and its datasheet name if pinouts.csv gives one
 
-No copper traces are generated: trace them in KiCad over the photo underlays.
+No copper traces are generated: trace them in KiCad over the photo underlays. A board you have edited in KiCad
+is not lost when this runs again: it is kept next to the new one as <name>-edited-1.kicad_pcb.
 """
 
+import argparse
 import base64
-import csv
 import os
 import re
 import sys
 import uuid
 
-import pcbnew
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import find_kicad  # noqa: E402
+try:
+    import pcbnew  # noqa: E402
+except ImportError:
+    sys.exit(find_kicad.run_again(__file__))
 import board as BD  # noqa: E402
 
+rows = BD.rows
 KDIR = os.path.join(BD.PROJECT, "kicad")
 OX, OY = 100.0, 50.0          # where the board's top-left corner sits on the KiCad sheet, mm
 NS = uuid.UUID("3b0a2f6e-51c7-4d1e-9a51-6f3c9d2e7a44")
@@ -66,22 +74,14 @@ def pt(x, y):
     return pcbnew.VECTOR2I(mm(OX + float(x)), mm(OY + float(y)))
 
 
-def rows(name):
-    path = os.path.join(BD.DATA, name)
-    if not os.path.exists(path):
-        return []
-    with open(path, newline="") as fh:
-        return list(csv.DictReader(fh))
-
-
-def load_footprint(spec):
+def load_footprint(spec, ref=""):
     lib, _, name = spec.partition(":")
     path = os.path.join(KDIR, lib + ".pretty")
     if not os.path.isdir(path):
         path = os.path.join(system_footprints(), lib + ".pretty")
     fp = pcbnew.FootprintLoad(path, name)
     if fp is None:
-        sys.exit("footprint not found: %s (looked in %s)" % (spec, path))
+        sys.exit("data/placement.csv, part %s: footprint not found: %s (looked in %s)" % (ref or "?", spec, path))
     fp.SetFPID(pcbnew.LIB_ID(lib, name))
     return fp
 
@@ -108,7 +108,7 @@ def orient_score(fp, spec):
 
 
 def place(board, r):
-    fp = load_footprint(r["footprint"])
+    fp = load_footprint(r["footprint"], r["ref"])
     fp.SetReference(r["ref"])
     fp.SetValue(r.get("value", ""))
     fp.SetPosition(pcbnew.VECTOR2I(0, 0))
@@ -146,6 +146,59 @@ def single_pad(board, ref, value, lib_name, shape, w, h, x, y, side):
         fp.Flip(fp.GetPosition(), pcbnew.FLIP_DIRECTION_LEFT_RIGHT)
 
 
+def body_box(fp):
+    """The box round the pins and the body of a part. Not round the lines KiCad draws beside it: vias often sit there."""
+    boxes = [p.GetBoundingBox() for p in fp.Pads()]
+    boxes += [d.GetBoundingBox() for d in fp.GraphicalItems() if d.GetLayer() in (pcbnew.F_Fab, pcbnew.B_Fab) and isinstance(d, pcbnew.PCB_SHAPE)]
+    if not boxes:
+        return fp.GetBoundingBox(False)
+    out = boxes[0]
+    for b in boxes[1:]:
+        out.Merge(b)
+    return out
+
+
+def small_part(board, r):
+    """A part found in the photos: its outline and name, and a pad at each end if it has two."""
+    x, y, w, h = (float(r[k]) for k in ("x_mm", "y_mm", "w_mm", "h_mm"))
+    fp = pcbnew.FOOTPRINT(board)
+    fp.SetFPID(pcbnew.LIB_ID("from-photos", re.sub(r"[^A-Za-z0-9]+", "_", r.get("size_class") or "PART").upper()))
+    fp.SetReference(r["id"])
+    fp.SetValue(r.get("size_class") or "")        # what it is cannot be read from a photo: only its size
+    fp.Reference().SetLayer(pcbnew.F_Fab)
+    for text in (fp.Reference(), fp.Value()):
+        text.SetTextSize(pcbnew.VECTOR2I(mm(0.6), mm(0.6)))
+        text.SetTextThickness(mm(0.09))
+    fp.Value().SetVisible(False)
+    box = pcbnew.PCB_SHAPE(fp, pcbnew.SHAPE_T_RECT)
+    box.SetLayer(pcbnew.F_Fab)
+    box.SetStart(pcbnew.VECTOR2I(mm(-w / 2), mm(-h / 2)))
+    box.SetEnd(pcbnew.VECTOR2I(mm(w / 2), mm(h / 2)))
+    box.SetWidth(mm(0.08))
+    fp.Add(box)
+    axis, middle = r.get("axis"), float(r.get("middle_mm") or 0)
+    if axis in ("x", "y"):
+        size = max(0.2, ((w if axis == "x" else h) - middle) / 2)
+        for number, way in (("1", -1), ("2", 1)):
+            off = mm(way * (middle + size) / 2)
+            pad = pcbnew.PAD(fp)
+            pad.SetNumber(number)
+            pad.SetAttribute(pcbnew.PAD_ATTRIB_SMD)
+            pad.SetShape(pcbnew.PAD_SHAPE_RECT)
+            pad.SetSize(pcbnew.VECTOR2I(mm(size), mm(h)) if axis == "x" else pcbnew.VECTOR2I(mm(w), mm(size)))
+            pad.SetLayerSet(pcbnew.PAD.SMDMask())
+            pad.SetPosition(pcbnew.VECTOR2I(off, 0) if axis == "x" else pcbnew.VECTOR2I(0, off))
+            fp.Add(pad)
+    fp.SetPosition(pt(x, y))
+    board.Add(fp)
+    if r["side"] == "bottom":
+        # mirrored left to right like everything on this side: end 1 is then on the right, so number them again
+        fp.Flip(fp.GetPosition(), pcbnew.FLIP_DIRECTION_LEFT_RIGHT)
+        if axis == "x":
+            for pad in fp.Pads():
+                pad.SetNumber("1" if pad.GetNumber() == "2" else "2")
+
+
 def pin_names():
     """{(ref, pin): name} from data/pinouts.csv and the pin lists in data/pins/."""
     names = {}
@@ -154,9 +207,8 @@ def pin_names():
         if not os.path.exists(f):
             print("pinouts.csv: %s names %s, which does not exist in data/pins/" % (r["ref"], r["pins_file"]))
             continue
-        with open(f, newline="", encoding="utf-8") as fh:
-            for q in csv.DictReader(fh):
-                names[(r["ref"], q["pin"].strip())] = q["function"].strip()
+        for q in rows(os.path.join("pins", r["pins_file"])):
+            names[(r["ref"], q["pin"].strip())] = q["function"].strip()
     return names
 
 
@@ -177,6 +229,7 @@ def image_size(path):
 
 
 def main():
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     if not rows("outline.csv"):
         sys.exit("data/outline.csv is missing: run trace_outline.py first")
     os.makedirs(KDIR, exist_ok=True)
@@ -224,14 +277,8 @@ def main():
     for r in rows("pads.csv"):
         single_pad(board, r["id"], "solder pad", "SOLDER_PAD", pcbnew.PAD_SHAPE_RECT, max(0.2, float(r["w_mm"])),
                    max(0.2, float(r["h_mm"])), r["x_mm"], r["y_mm"], r["side"])
-    for r in rows("components.csv"):          # small parts: outline only, value unknown
-        box = pcbnew.PCB_SHAPE(board, pcbnew.SHAPE_T_RECT)
-        box.SetLayer(pcbnew.F_Fab if r["side"] == "top" else pcbnew.B_Fab)
-        x, y, w, h = (float(r[k]) for k in ("x_mm", "y_mm", "w_mm", "h_mm"))
-        box.SetStart(pt(x - w / 2, y - h / 2))
-        box.SetEnd(pt(x + w / 2, y + h / 2))
-        box.SetWidth(mm(0.08))
-        board.Add(box)
+    for r in rows("components.csv"):
+        small_part(board, r)
     for r in rows("placeholders.csv"):
         box = pcbnew.PCB_SHAPE(board, pcbnew.SHAPE_T_RECT)
         box.SetLayer(pcbnew.Dwgs_User)
@@ -318,30 +365,31 @@ def main():
         print("measured connections: %d pads put on nets from probes.csv" % n_meas)
 
     # lists the other scripts use to keep clear of, and to name, the placed parts
-    with open(os.path.join(BD.DATA, "known-parts.csv"), "w", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(["ref", "side", "x0_mm", "y0_mm", "x1_mm", "y1_mm"])
-        for ref in sorted(placed):
-            bb = placed[ref].GetBoundingBox(False)
-            w.writerow([ref, "bottom" if placed[ref].IsFlipped() else "top"] +
-                       ["%.2f" % v for v in (pcbnew.ToMM(bb.GetX()) - OX, pcbnew.ToMM(bb.GetY()) - OY,
-                                             pcbnew.ToMM(bb.GetRight()) - OX, pcbnew.ToMM(bb.GetBottom()) - OY)])
-    with open(os.path.join(BD.DATA, "known-pads.csv"), "w", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(["ref", "pad", "side", "x_mm", "y_mm", "w_mm", "h_mm", "part_x_mm", "part_y_mm", "net", "function"])
-        for ref in sorted(placed):
-            fp = placed[ref]
-            pads = [p for p in fp.Pads() if p.GetNumber()]
-            cx = sum(p.GetPosition().x for p in pads) / max(1, len(pads))
-            cy = sum(p.GetPosition().y for p in pads) / max(1, len(pads))
-            for p in pads:
-                bb = p.GetBoundingBox()
-                w.writerow([ref, p.GetNumber(), "bottom" if fp.IsFlipped() else "top",
-                            "%.3f" % (pcbnew.ToMM(p.GetPosition().x) - OX), "%.3f" % (pcbnew.ToMM(p.GetPosition().y) - OY),
-                            "%.3f" % pcbnew.ToMM(bb.GetWidth()), "%.3f" % pcbnew.ToMM(bb.GetHeight()),
-                            "%.3f" % (pcbnew.ToMM(cx) - OX), "%.3f" % (pcbnew.ToMM(cy) - OY), pad_net.get((ref, p.GetNumber()), ""),
-                            names.get((ref, p.GetNumber()), "")])
+    table = []
+    for ref in sorted(placed):
+        bb = body_box(placed[ref])
+        table.append([ref, "bottom" if placed[ref].IsFlipped() else "top"] +
+                     ["%.2f" % v for v in (pcbnew.ToMM(bb.GetX()) - OX, pcbnew.ToMM(bb.GetY()) - OY,
+                                           pcbnew.ToMM(bb.GetRight()) - OX, pcbnew.ToMM(bb.GetBottom()) - OY)])
+    BD.write_rows("known-parts.csv", ["ref", "side", "x0_mm", "y0_mm", "x1_mm", "y1_mm"], table)
+    table = []
+    for ref in sorted(placed):
+        fp = placed[ref]
+        pads = [p for p in fp.Pads() if p.GetNumber()]
+        cx = sum(p.GetPosition().x for p in pads) / max(1, len(pads))
+        cy = sum(p.GetPosition().y for p in pads) / max(1, len(pads))
+        for p in pads:
+            bb = p.GetBoundingBox()
+            through = p.GetAttribute() == pcbnew.PAD_ATTRIB_PTH          # goes through the board: copper on both sides
+            table.append([ref, p.GetNumber(), "both" if through else "bottom" if fp.IsFlipped() else "top",
+                          "%.3f" % (pcbnew.ToMM(p.GetPosition().x) - OX), "%.3f" % (pcbnew.ToMM(p.GetPosition().y) - OY),
+                          "%.3f" % pcbnew.ToMM(bb.GetWidth()), "%.3f" % pcbnew.ToMM(bb.GetHeight()),
+                          "%.3f" % (pcbnew.ToMM(cx) - OX), "%.3f" % (pcbnew.ToMM(cy) - OY),
+                          pad_net.get((ref, p.GetNumber()), ""), names.get((ref, p.GetNumber()), "")])
+    BD.write_rows("known-pads.csv", ["ref", "pad", "side", "x_mm", "y_mm", "w_mm", "h_mm", "part_x_mm", "part_y_mm", "net",
+                                     "function"], table)
 
+    kept = BD.keep_if_changed(out)
     board.GetDesignSettings().SetAuxOrigin(pt(0, 0))
     pcbnew.SaveBoard(out, board)
 
@@ -366,6 +414,9 @@ def main():
                       % (cx, cy, layer, 300.0 / (BD.FLAT_PPMM * 25.4), uuid.uuid5(NS, "img/" + layer), lines))
     with open(out, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text[:-1].rstrip() + "\n" + "\n".join(blocks) + "\n)\n")
+    BD.remember(out)
+    if kept:
+        print("The board file there was not as the last export left it. It is kept as %s" % os.path.relpath(kept, BD.PROJECT))
 
     print("%s: %d outline points, %d holes, %d placed parts, %d vias, %d test pads, %d solder pads, "
           "%d small-part outlines, %d named nets, %d photo underlays"

@@ -12,15 +12,19 @@ Writes  data/outline-traced.csv   the traced outline: x, y in mm from the board'
 Needs Pillow and numpy only.
 """
 
+import argparse
 import csv
 import os
 import sys
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import board as BD  # noqa: E402
+import colour as K  # noqa: E402
+import shapes as S  # noqa: E402
+
 PPMM, MARGIN = BD.FLAT_PPMM, BD.MARGIN
 WORK = 20.0  # px/mm used for tracing
 
@@ -28,31 +32,7 @@ WORK = 20.0  # px/mm used for tracing
 def mask_of(path):
     im = Image.open(path).convert("RGB")
     im = im.resize((round(im.width * WORK / PPMM), round(im.height * WORK / PPMM)), Image.BILINEAR)
-    hsv = np.asarray(im.convert("HSV"), dtype=float)
-    h, s, v = hsv[..., 0] * 360 / 255, hsv[..., 1] / 255, hsv[..., 2] / 255
-    return (h > 35) & (h < 175) & (s > 0.30) & (v > 0.18)
-
-
-def close_open(m, k):
-    mi = Image.fromarray((m * 255).astype("uint8"))
-    mi = mi.filter(ImageFilter.MaxFilter(k)).filter(ImageFilter.MinFilter(k))
-    return np.asarray(mi) > 127
-
-
-def flood(m, seeds):
-    """Pixels of m reachable from the seed pixels (4-connected)."""
-    out = np.zeros(m.shape, dtype=bool)
-    H, W = m.shape
-    stack = [s for s in seeds if m[s]]
-    for s in stack:
-        out[s] = True
-    while stack:
-        y, x = stack.pop()
-        for yy, xx in ((y + 1, x), (y - 1, x), (y, x + 1), (y, x - 1)):
-            if 0 <= yy < H and 0 <= xx < W and m[yy, xx] and not out[yy, xx]:
-                out[yy, xx] = True
-                stack.append((yy, xx))
-    return out
+    return K.board_pixels(im, K.of_board())
 
 
 def trace(m):
@@ -99,7 +79,6 @@ def simplify(pts, tol):
             return seg[:1]
         return np.vstack([dp(seg[: i + 1]), dp(seg[i:])])
 
-    import sys
     sys.setrecursionlimit(10000)
     return np.vstack([dp(pts[: far + 1]), dp(np.vstack([pts[far:], pts[:1]]))])
 
@@ -124,23 +103,22 @@ def snap(poly, min_len=1.2, max_deg=3.0):
 
 
 def main():
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
     top = mask_of(BD.flat("top"))
     bot = mask_of(BD.flat("bottom"))
-    both = close_open(top | bot, 5)
+    both = S.close(top | bot, 5)
 
-    # background = non-board pixels connected to the image border
+    # the background is what is not board and reaches the border of the picture
     H, W = both.shape
-    border = [(0, x) for x in range(W)] + [(H - 1, x) for x in range(W)] + \
-             [(y, 0) for y in range(H)] + [(y, W - 1) for y in range(H)]
-    bg = flood(~both, border)
-    solid = ~bg                      # the board with every enclosed gap filled
-    ys, xs = np.nonzero(solid)
-    solid = flood(solid, [(int(ys[len(ys) // 2]), int(xs[len(xs) // 2]))])
+    lab, _ = S.label(~both)
+    outside = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+    solid = ~(np.isin(lab, outside[outside > 0]))         # the board with every enclosed gap filled
+    lab, n = S.label(solid)
+    if not n:
+        sys.exit("No board found in the flattened photos.")
+    solid = lab == int(np.argmax(np.bincount(lab[lab > 0])))
     # smooth the edge: removes the small plated edge slots and photo noise
-    si = Image.fromarray((solid * 255).astype("uint8"))
-    si = si.filter(ImageFilter.MaxFilter(13)).filter(ImageFilter.MinFilter(13))
-    si = si.filter(ImageFilter.MinFilter(7)).filter(ImageFilter.MaxFilter(7))
-    solid = np.asarray(si) > 127
+    solid = S.open_(S.close(solid, 13), 7)
 
     poly = simplify(trace(solid), tol=0.18 * WORK)
     poly = (poly + 0.5) / WORK - MARGIN
@@ -153,29 +131,25 @@ def main():
     print("outline: %d points, bounding box %.2f x %.2f mm"
           % (len(poly), np.ptp(poly[:, 0]), np.ptp(poly[:, 1])))
 
-    # holes: gaps that are dark (see-through) in BOTH photos
-    def dark(path):
-        im = Image.open(path).convert("L")
-        im = im.resize((W, H), Image.BILINEAR)
-        return np.asarray(im, dtype=float) < 75
-    gaps = solid & ~top & ~bot & dark(BD.flat("top")) \
-        & dark(BD.flat("bottom"))
-    gaps = close_open(gaps, 3)
-    seen = np.zeros_like(gaps)
+    # holes: gaps in both photos that show what is behind the board: dark, or the colour of the table
+    def see_through(path):
+        a = np.asarray(Image.open(path).convert("RGB").resize((W, H), Image.BILINEAR), np.float32)
+        table = np.median(a[~S.grow(solid, 9)], axis=0)
+        like_table = np.abs(a / (a.sum(axis=2, keepdims=True) + 1) - table / table.sum()).max(axis=2) < 0.035
+        lum = a.mean(axis=2)
+        return (lum < 75) | like_table & (lum < 1.15 * table.mean())
+    gaps = solid & ~top & ~bot & see_through(BD.flat("top")) & see_through(BD.flat("bottom"))
+    lab, n = S.label(S.open_(S.close(gaps, 3), 5))
+    st = S.stats(lab, n)
     cands = []
     print("hole candidates (x_mm, y_mm, diameter_mm, roundness):")
-    for y, x in zip(*np.nonzero(gaps)):
-        if seen[y, x]:
-            continue
-        blob = flood(gaps & ~seen, [(int(y), int(x))])
-        seen |= blob
-        area = blob.sum()
+    for i in range(1, n + 1):
+        area = st["area"][i]
         if area < 0.2 * WORK * WORK:
             continue
-        by, bx = np.nonzero(blob)
         dia = 2 * np.sqrt(area / np.pi) / WORK
-        box = max(np.ptp(bx) + 1, np.ptp(by) + 1) / WORK
-        hx, hy = bx.mean() / WORK - MARGIN + 0.025, by.mean() / WORK - MARGIN + 0.025
+        box = max(st["x1"][i] - st["x0"][i] + 1, st["y1"][i] - st["y0"][i] + 1) / WORK
+        hx, hy = st["cx"][i] / WORK - MARGIN + 0.025, st["cy"][i] / WORK - MARGIN + 0.025
         print("  %.2f, %.2f, %.2f, %.2f" % (hx, hy, dia, dia / box))
         cands.append((hx, hy, dia, dia / box))
     # first run: start the two hand-editable files from what was traced

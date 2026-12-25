@@ -18,10 +18,9 @@ Takes about 4 seconds per photo per CPU core. Needs Pillow and numpy only (no Op
 
 import argparse
 import csv
-import pickle
-import glob
 import math
 import os
+import pickle
 import sys
 from multiprocessing import Pool
 
@@ -31,6 +30,7 @@ from PIL import Image, ImageDraw, ImageOps
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import board as BD  # noqa: E402
+from shapes import fast_len  # noqa: E402
 
 PH = BD.PHOTOS
 OUT = BD.MAPS
@@ -125,23 +125,11 @@ def pil_coeffs(M):
 _base = {}
 
 
-def fast_len(n):
-    """Smallest size >= n with only the factors 2, 3 and 5 (keeps the FFT fast)."""
-    while True:
-        m = n
-        for f in (2, 3, 5):
-            while m % f == 0:
-                m //= f
-        if m == 1:
-            return n
-        n += 1
-
-
 def base(side):
     if side not in _base:
         im = Image.open(flat_path(side)).convert("L")
         grid = os.path.join(OUT, "%s-grid.jpg" % side)
-        if os.environ.get("TONO_BASE") == "grid" and os.path.exists(grid):
+        if os.environ.get("PCB_MATCH_BASE") == "grid" and os.path.exists(grid):
             # second pass: match against the sharper 10 mm block map instead of the overview photo
             im = Image.open(grid).convert("L").resize(im.size, Image.LANCZOS)
         wc, hc = round(im.width * PPC / BASE_PPMM), round(im.height * PPC / BASE_PPMM)
@@ -368,34 +356,48 @@ def stitch(side, regs, ppmm):
 
 # ------------------------------------------------------------------ main
 
+def combine(old, new, there=None):
+    """The saved matches with the new ones put in. A good match is not lost because a second try failed.
+    there: names of the photos that still exist, to drop matches of deleted ones."""
+    out = {g["name"]: g for g in old if there is None or g["name"] in there}
+    for g in new:
+        if g["side"] or not (out.get(g["name"]) or {}).get("side"):
+            out[g["name"]] = g
+    return [out[k] for k in sorted(out)]
+
+
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--only", default="")
-    ap.add_argument("--jobs", type=int, default=6)
-    ap.add_argument("--ppmm", type=float, default=50)
-    ap.add_argument("--no-stitch", action="store_true")
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--only", default="", help="match only these photos again (names without .jpg, with commas between)")
+    ap.add_argument("--jobs", type=int, default=BD.JOBS, help="photos worked on at once (default %(default)s)")
+    ap.add_argument("--ppmm", type=float, default=50, help="pixels per mm of the blended maps (default %(default)s)")
+    ap.add_argument("--no-stitch", action="store_true", help="only match, do not blend the maps")
     ap.add_argument("--restitch", action="store_true", help="reuse the last matching results")
     ap.add_argument("--base", choices=("flat", "grid"), default="flat",
                     help="match against the overview photo (flat) or the 10 mm block map (grid)")
     ap.add_argument("--retry-unmatched", action="store_true",
                     help="keep the saved matches and only retry the photos that did not match")
     a = ap.parse_args()
-    os.environ["TONO_BASE"] = a.base
+    os.environ["PCB_MATCH_BASE"] = a.base
+    BD.tell_left_out()
     files = BD.photo_files()
-    if a.only:
-        want = set(a.only.split(","))
-        files = [f for f in files if photo_name(f) in want]
+    there = {photo_name(f) for f in files}
     if not files:
-        sys.exit("no photos found in the project's photos folder")
+        sys.exit("No JPG or PNG photos found in the photos folder of your project.")
+    if a.only:
+        want = {photo_name(w.strip()) if w.strip().lower().endswith((".jpg", ".jpeg", ".png")) else w.strip() for w in a.only.split(",")}
+        if want - there:
+            sys.exit("--only: no such photo: " + ", ".join(sorted(want - there)))
+        files = [f for f in files if photo_name(f) in want]
     os.makedirs(OUT, exist_ok=True)
     cache = os.path.join(BD.WORK, "registration.pkl")
     old = []
-    if a.retry_unmatched and os.path.exists(cache):
+    if os.path.exists(cache) and (a.retry_unmatched or a.only):
         with open(cache, "rb") as fh:
             old = pickle.load(fh)
+    if a.retry_unmatched:
         keep = {g["name"] for g in old if g["side"] or g.get("why") == "overview photo"}
         files = [f for f in files if photo_name(f) not in keep]
-        old = [g for g in old if g["name"] in keep]
         print("retrying %d unmatched photos" % len(files), flush=True)
     if a.restitch and os.path.exists(cache):
         with open(cache, "rb") as fh:
@@ -410,10 +412,9 @@ def main():
                           % (g["name"], g["side"], g["inliers"], g["ppmm"], g["centre"][0], g["centre"][1]), flush=True)
                 else:
                     print("%s  skipped: %s" % (g["name"], g.get("why")), flush=True)
-        regs = old + regs
-        if not a.only:
-            with open(cache, "wb") as fh:
-                pickle.dump(regs, fh)
+        regs = combine(old, regs, there)
+        with open(cache, "wb") as fh:
+            pickle.dump(regs, fh)
     regs.sort(key=lambda t: t["name"])
     with open(os.path.join(OUT, "registration.csv"), "w", newline="") as fh:
         w = csv.writer(fh)

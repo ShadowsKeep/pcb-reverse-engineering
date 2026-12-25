@@ -12,6 +12,7 @@ body:
       label: Which step?
       options:
         - Installing the plugin
+        - run_steps.py (all steps)
         - rectify_photo.py (flattening the whole-board photo)
         - trace_outline.py (outline and holes)
         - match_photos.py (matching close-ups)
@@ -21,7 +22,9 @@ body:
         - review_tool.py (the editor)
         - suggest_vias.py
         - map_traces.py / trace following
+        - crop_parts.py (pictures of the chips)
         - export_kicad.py
+        - demo_board.py
         - Something else
     validations:
       required: true

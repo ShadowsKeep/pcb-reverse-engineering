@@ -5,7 +5,7 @@ and the single sharpest photo that agrees with the overview is used for the whol
 One photo per block means no blending blur inside a block.
 
 Usage (from your project folder; run match_photos.py first):
-  python build_grid_map.py [--ppmm 64] [--jobs 7]
+  python build_grid_map.py [--ppmm 64] [--jobs 4]
   python build_grid_map.py --base grid                       second pass, see README
   python build_grid_map.py --base flat --only-blocks bottom:2:0     redo single blocks
 
@@ -53,6 +53,29 @@ def render(im, H, rect, pp, resample=Image.BICUBIC):
     return im.transform((w, h), Image.PERSPECTIVE, B.pil_coeffs(M), resample)
 
 
+def detail(t):
+    """How much fine detail a picture shows: the middle value over its patches, also when it is only a narrow strip."""
+    lap = 4 * t[1:-1, 1:-1] - t[:-2, 1:-1] - t[2:, 1:-1] - t[1:-1, :-2] - t[1:-1, 2:]
+    if not lap.size:
+        return 0.0
+    n = 160
+    return float(np.median([lap[i:i + n, j:j + n].var() for i in range(0, max(1, lap.shape[0] - n // 2), n)
+                            for j in range(0, max(1, lap.shape[1] - n // 2), n)]))
+
+
+def blocks(text):
+    """"bottom:2:0,top:0:1" -> [("bottom", 2, 0), ("top", 0, 1)]: side, column and row, counted from 0."""
+    out = []
+    for tok in (t.strip() for t in text.split(",")):
+        side, _, rest = tok.partition(":")
+        c, _, r = rest.partition(":")
+        if side not in ("top", "bottom") or not c.isdigit() or not r.isdigit() or int(c) >= COLS or int(r) >= ROWS:
+            sys.exit("--only-blocks: %r is not a block. Write side:column:row, such as bottom:2:0 (columns 0 to %d, rows 0 to %d)"
+                     % (tok, COLS - 1, ROWS - 1))
+        out.append((side, int(c), int(r)))
+    return out
+
+
 def score_photo(g):
     """For one photo: every block it covers, with a locally refined fit and a quality score."""
     im = load_photo(g).convert("L")
@@ -82,9 +105,7 @@ def score_photo(g):
             if nin == 0 and g["inliers"] < 30:
                 continue
             t = np.asarray(render(im, Hl, rect, PP, Image.BILINEAR), float)
-            lap = 4 * t[1:-1, 1:-1] - t[:-2, 1:-1] - t[2:, 1:-1] - t[1:-1, :-2] - t[1:-1, 2:]
-            sharp = float(np.median([lap[i:i + 160, j:j + 160].var()
-                                     for i in range(0, lap.shape[0] - 80, 160) for j in range(0, lap.shape[1] - 80, 160)]))
+            sharp = detail(t)
             ts = np.asarray(render(im, Hl, rect, B.PPF, Image.BILINEAR), float)
             bx, by = int(round((x0 + B.MARGIN) * B.PPF)), int(round((y0 + B.MARGIN) * B.PPF))
             bb = base[by:by + ts.shape[0], bx:bx + ts.shape[1]]
@@ -115,10 +136,9 @@ def repick(a, cands, by_name, tiles_dir):
     """Replace single blocks, trying candidates sharpest first and keeping the first one
     that the overview photo agrees is in the right place."""
     import check_blocks as C
-    rows = list(csv.reader(open(os.path.join(B.OUT, "grid-tiles.csv"), newline="")))
-    for tok in a.only_blocks.split(","):
-        side, c, r = tok.split(":")
-        c, r = int(c), int(r)
+    with open(os.path.join(B.OUT, "grid-tiles.csv"), newline="", encoding="utf-8") as fh:
+        rows = list(csv.reader(fh))
+    for side, c, r in blocks(a.only_blocks):
         rect = block_rect(c, r)
         flatp = C.padded_flat(side)
         cs = sorted((k for k in cands if k["side"] == side and k["c"] == c and k["r"] == r and k["ncc"] >= 0.3),
@@ -154,22 +174,24 @@ def repick(a, cands, by_name, tiles_dir):
             if row[0] == side and int(row[1]) == c and int(row[2]) == r:
                 row[5:9] = label
         print("%s c%d r%d: %s (tried %d candidates)" % (side, c, r, label[0], len(cs)))
-    with open(os.path.join(B.OUT, "grid-tiles.csv"), "w", newline="") as fh:
+    with open(os.path.join(B.OUT, "grid-tiles.csv"), "w", newline="", encoding="utf-8") as fh:
         csv.writer(fh).writerows(rows)
 
 
 def main():
     global PP
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--ppmm", type=float, default=64)
-    ap.add_argument("--jobs", type=int, default=7)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ppmm", type=float, default=64, help="pixels per mm of the maps (default %(default)s)")
+    ap.add_argument("--jobs", type=int, default=BD.JOBS, help="photos worked on at once (default %(default)s)")
     ap.add_argument("--base", choices=("flat", "grid"), default="flat",
                     help="align blocks against the overview photo (flat) or the last block map (grid)")
     ap.add_argument("--only-blocks", default="",
                     help="re-pick only these blocks, e.g. bottom:2:0,bottom:0:0 (side:col:row), checking "
                          "each candidate's position against the overview photo; everything else is kept")
     a = ap.parse_args()
-    os.environ["TONO_BASE"] = a.base
+    if a.only_blocks:
+        blocks(a.only_blocks)                      # a typing mistake is told now, not after a minute of work
+    os.environ["PCB_MATCH_BASE"] = a.base
     PP = a.ppmm
     with open(os.path.join(BD.WORK, "registration.pkl"), "rb") as fh:
         regs = [g for g in pickle.load(fh) if g["side"]]
@@ -204,7 +226,7 @@ def main():
         for w in chosen.values():
             jobs.setdefault((w["name"], w["side"]), []).append(w)
         list(pool.imap_unordered(render_winners, [(by_name[k], v, a.ppmm, tiles_dir) for k, v in jobs.items()]))
-    with open(os.path.join(B.OUT, "grid-tiles.csv"), "w", newline="") as fh:
+    with open(os.path.join(B.OUT, "grid-tiles.csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(["side", "col", "row", "x_mm", "y_mm", "photo", "agreement", "sharpness", "local_matches", "candidates"])
         for side in ("top", "bottom"):
